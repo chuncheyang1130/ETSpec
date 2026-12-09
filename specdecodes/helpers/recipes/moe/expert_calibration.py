@@ -242,7 +242,7 @@ def run_calibration(
         )
         logging.info("[calib] static KV cache: max_cache_len=%d", int(max_cache_len))
     else:
-        past_kv = create_kv_cache("dynamic")
+        past_kv = create_kv_cache("dynamic", config=getattr(model, "config", None))
 
     # Build the generator BEFORE compiling so `prefill_forward` captures the eager
     # forward; only the decode forward is compiled (static shapes via the cache).
@@ -286,7 +286,7 @@ def run_calibration(
         if static:
             past_kv.reset()
         else:
-            past_kv = create_kv_cache("dynamic")
+            past_kv = create_kv_cache("dynamic", config=getattr(model, "config", None))
 
     if deferred_tracking:
         install_expert_usage_tracker(model, track_activation=track_activation,
@@ -306,7 +306,7 @@ def run_calibration(
             # and the final chunk requests only one token's logits.  A fresh
             # dynamic cache per sequence bounds activation and attention memory by
             # replay_chunk_size instead of the full prompt/response length.
-            replay_cache = create_kv_cache("dynamic")
+            replay_cache = create_kv_cache("dynamic", config=getattr(model, "config", None))
             outputs = generator._chunked_prefill_forward(
                 replay_ids.to(device),
                 replay_cache,

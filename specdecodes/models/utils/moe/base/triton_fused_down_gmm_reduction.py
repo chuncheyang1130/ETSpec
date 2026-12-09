@@ -192,16 +192,17 @@ def triton_fused_down_gmm_reduction(
         triton.cdiv(H, BLOCK_H),
     )
 
-    _fused_down_gmm_reduction[grid](
-        interm, w_down,
-        active_experts, token_offsets, sorted_token_ids, routing_weights,
-        acc,
-        T, IM, H, top_k,
-        interm.stride(0), interm.stride(1),
-        w_down.stride(0), w_down.stride(1), w_down.stride(2),
-        acc.stride(0), acc.stride(1),
-        BLOCK_T=BLOCK_T, BLOCK_H=BLOCK_H, BLOCK_IM=BLOCK_IM,
-    )
+    with torch.cuda.device(interm.device):   # launch on the tensors' GPU (multi-GPU models)
+        _fused_down_gmm_reduction[grid](
+            interm, w_down,
+            active_experts, token_offsets, sorted_token_ids, routing_weights,
+            acc,
+            T, IM, H, top_k,
+            interm.stride(0), interm.stride(1),
+            w_down.stride(0), w_down.stride(1), w_down.stride(2),
+            acc.stride(0), acc.stride(1),
+            BLOCK_T=BLOCK_T, BLOCK_H=BLOCK_H, BLOCK_IM=BLOCK_IM,
+        )
 
     return acc.to(dtype)
 

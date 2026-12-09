@@ -29,14 +29,15 @@ from .grouped_moe import GroupedMoEForward
 from .triton_fused_gate_up_gmm_silu import activation_code, triton_fused_gate_up_gmm_silu
 from .triton_fused_down_gmm_reduction import triton_fused_down_gmm_reduction
 from .moe_arch import (
-    _HF_BLOCKS, describe_moe_block, is_moe_block, router_weight, topk_routing,
+    _HF_BLOCKS, SharedExpertMixin, describe_moe_block, is_moe_block,
+    router_bias, router_in_fp32, router_logits, router_weight, topk_routing,
 )
 
 
 from typing import Optional
 
 def _is_qwen3_moe_block(module: nn.Module) -> bool:
-    """True for an unrestructured MoE block (HF Qwen3-MoE or the Gemma 4 adapter)."""
+    """True for an unrestructured MoE block (HF Qwen3-MoE / Kimi-Linear or the Gemma 4 adapter)."""
     return is_moe_block(module) and module.__class__.__name__ in _HF_BLOCKS
 
 def get_grouped_matmul_metadata(topk_indices: torch.Tensor, num_experts: int):
@@ -87,7 +88,7 @@ def get_grouped_matmul_metadata(topk_indices: torch.Tensor, num_experts: int):
     return active_experts, token_offsets, sorted_token_ids
 
 
-class Qwen3MoeStackedBlock(GroupedMoEForward, nn.Module):
+class Qwen3MoeStackedBlock(GroupedMoEForward, SharedExpertMixin, nn.Module):
     """Stacked-weight bf16 MoE block (full / subset / shared-weight draft).
 
     `forward` comes from `GroupedMoEForward`; this class supplies the four hooks,
@@ -107,6 +108,9 @@ class Qwen3MoeStackedBlock(GroupedMoEForward, nn.Module):
         top_k: int,
         norm_topk_prob: bool,
         *,
+        scoring: str = "softmax",
+        routed_scaling_factor: float = 1.0,
+        shared_intermediate_size: int = 0,
         activation: str = "silu",
         kept: Optional[int] = None,
         sig_mode: str = "l1",
@@ -121,9 +125,17 @@ class Qwen3MoeStackedBlock(GroupedMoEForward, nn.Module):
         self.num_experts = int(num_experts)
         self.top_k = int(top_k)
         self.norm_topk_prob = bool(norm_topk_prob)
+        # Kimi-Linear scores experts independently (sigmoid) and rescales the
+        # normalised weights; Qwen3 is plain softmax with the factor at 1.0.
+        self.router_scoring = str(scoring)
+        self.routed_scaling_factor = float(routed_scaling_factor)
         # Expert nonlinearity (moe_arch.SILU / GELU_TANH); carried to the hybrid block.
         self.activation = str(activation)
         self._act = activation_code(self.activation)
+        self.init_shared_experts(
+            shared_intermediate_size, self.hidden_size, dtype=dtype, device=device
+        )
+        self.register_buffer("e_score_correction_bias", None, persistent=True)
         if not (0 < self.top_k <= self.num_experts):
             raise ValueError(
                 f"top_k ({self.top_k}) must be in (0, num_experts={self.num_experts}]."
@@ -188,11 +200,15 @@ class Qwen3MoeStackedBlock(GroupedMoEForward, nn.Module):
             num_experts=num_experts,
             top_k=top_k,
             norm_topk_prob=norm_topk_prob,
+            scoring=spec.scoring,
+            routed_scaling_factor=spec.routed_scaling_factor,
+            shared_intermediate_size=spec.shared_intermediate_size,
             activation=spec.activation,
             sig_mode=sig_mode,
             owns_store=True,
         ).to(device=target_device, dtype=target_dtype)
         block._compute_dtype = target_dtype
+        block.router_fp32 = bool(spec.router_fp32)
 
         with torch.no_grad():
             # ================================================
@@ -204,6 +220,16 @@ class Qwen3MoeStackedBlock(GroupedMoEForward, nn.Module):
                     device=target_device, dtype=target_dtype),
             )
 
+            # The sigmoid router's selection bias steers the top-k only; it never enters
+            # the mixing weights, so it is carried as its own buffer.
+            bias = router_bias(hf_block)
+            if bias is not None:
+                block.register_buffer(
+                    "e_score_correction_bias",
+                    bias.detach().clone().to(device=target_device, dtype=torch.float32),
+                )
+
+            block.load_shared_experts(hf_block)
 
             # ================================================
             # 2-1. Build gate stacked weights: [E, IM, H]
@@ -393,19 +419,29 @@ class Qwen3MoeStackedBlock(GroupedMoEForward, nn.Module):
         exactly top-k directly over retained rows and maps local slots back to global
         expert ids.
         """
+        bias = self.e_score_correction_bias
         if self.kept < self.num_experts:
             # Map local kept slots back to global ids only after top-k. This preserves
-            # the stacked full-store indexing used by the GMM kernels.
+            # the stacked full-store indexing used by the GMM kernels. The selection
+            # bias is restricted to the same retained rows.
             kept_router = self.router_weights.index_select(0, self.selected_expert_ids)
-            kept_logits = F.linear(x, kept_router).to(torch.float32)         # [T, kept]
+            kept_logits = router_logits(x, kept_router, self.router_scoring, router_in_fp32(self))  # [T, kept] fp32
             topk_w, topk_slot = topk_routing(
-                kept_logits, self.top_k, norm_topk_prob=self.norm_topk_prob,
+                kept_logits, self.top_k,
+                scoring=self.router_scoring,
+                bias=None if bias is None else bias.index_select(0, self.selected_expert_ids),
+                norm_topk_prob=self.norm_topk_prob,
+                routed_scaling_factor=self.routed_scaling_factor,
             )
             return topk_w.to(x.dtype), self.selected_expert_ids[topk_slot]
 
-        all_logits = F.linear(x, self.router_weights).to(torch.float32)      # [T, E]
+        all_logits = router_logits(x, self.router_weights, self.router_scoring, router_in_fp32(self))  # [T, E] fp32
         topk_probs, topk_idx = topk_routing(
-            all_logits, self.top_k, norm_topk_prob=self.norm_topk_prob,
+            all_logits, self.top_k,
+            scoring=self.router_scoring,
+            bias=bias,
+            norm_topk_prob=self.norm_topk_prob,
+            routed_scaling_factor=self.routed_scaling_factor,
         )
         return topk_probs.to(x.dtype), topk_idx                              # full: global ids directly
 

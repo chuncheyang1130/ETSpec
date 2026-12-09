@@ -21,7 +21,10 @@ from .ordinary_svd import (
     input_metric_from_samples,
     uninformative_input_metric,
 )
-from .moe_arch import SILU, activation_derivative, activation_fn, describe_moe_block
+from .moe_arch import (
+    SIGMOID, SILU, SharedExpertMixin, activation_derivative, activation_fn,
+    describe_moe_block, router_bias, router_in_fp32, router_logits, topk_routing,
+)
 from .qwen3_moe_stacked import Qwen3MoeStackedBlock
 from .triton_fused_down_gmm_reduction import triton_fused_down_gmm_reduction
 from .triton_fused_gate_up_gmm_silu import activation_code, triton_fused_gate_up_gmm_silu
@@ -115,6 +118,13 @@ FACTOR_CALIBRATIONS = ("shortlist", "topk_g2", "topk_g1", "topk_uniform")
 FACTOR_OUTPUT_METRICS = ("none", "jacobian")
 
 
+# How a softmax router WITHOUT top-k renorm (DeepSeek-V2) weights the survivors of a
+# removal: "kept" = softmax over retained experts (router-row slicing), "full" = the
+# original probabilities, "preserve" = the original probabilities rescaled to the
+# token's original top-k sum. Renormalised and sigmoid routers ignore it.
+REMOVED_SOFTMAX_MODES = ("kept", "full", "preserve")
+
+
 def factor_calibration_selection(
     logits: torch.Tensor,
     *,
@@ -123,6 +133,11 @@ def factor_calibration_selection(
     norm_topk_prob: bool,
     router_candidates: int,
     retained: torch.Tensor | None = None,
+    scoring: str = "softmax",
+    bias: torch.Tensor | None = None,
+    routed_scaling_factor: float = 1.0,
+    full_partition: bool = False,
+    preserve_mass: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-token calibration experts and the weight of each (token, expert) pair.
 
@@ -134,6 +149,19 @@ def factor_calibration_selection(
     retained experts only, exactly like the deployed router, so a removed
     expert's traffic lands on the next retained expert with a renormalized
     weight. ``None`` means nothing is removed. The shortlist mode ignores it.
+
+    ``scoring``/``bias``/``routed_scaling_factor`` describe the block's router.
+    Under softmax (Qwen3) the defaults reproduce the original computation
+    exactly. Under sigmoid (Kimi-Linear) selection uses the biased score while
+    the weight is the unbiased one, matching what the deployed block applies.
+
+    ``full_partition`` matters only for a softmax router without top-k renorm
+    (DeepSeek-V2) deployed with ``removed_softmax="full"``: retained experts then
+    keep their full-router probability ``exp(l) / Z_full``, so the weight is the
+    unmasked softmax gathered at the retained top-k. ``False`` = softmax over the
+    retained experts (router-row slicing, ``removed_softmax="kept"``).
+    ``preserve_mass`` (``removed_softmax="preserve"``): the full-partition weights
+    rescaled to the token's ORIGINAL top-k probability sum.
     """
 
     mode = str(factor_calibration)
@@ -144,6 +172,33 @@ def factor_calibration_selection(
     logits = logits.float()
     experts = int(logits.shape[-1])
     shortlist_width = min(int(router_candidates), experts)
+    if scoring == SIGMOID:
+        scores = logits.sigmoid()
+        ranking = scores if bias is None else scores + bias.to(scores).reshape(1, -1)
+        if mode == "shortlist":
+            ids = torch.topk(ranking, k=shortlist_width, dim=-1).indices
+            picked = scores.gather(-1, ids)
+            return ids, (picked / picked.sum(-1, keepdim=True).clamp_min(1e-20)).square()
+        if retained is not None:
+            retained = torch.as_tensor(retained, dtype=torch.bool).reshape(-1)
+            if int(retained.numel()) != experts:
+                raise ValueError(
+                    f"retained mask has {int(retained.numel())} entries "
+                    f"for {experts} experts"
+                )
+            if int(retained.sum().item()) < int(top_k):
+                raise ValueError("the plan retains fewer than top_k experts")
+            ranking = ranking.masked_fill(~retained.to(ranking.device), -torch.inf)
+        ids = torch.topk(ranking, k=min(int(top_k), experts), dim=-1).indices
+        if mode == "topk_uniform":
+            return ids, torch.ones_like(ids, dtype=logits.dtype)
+        routing = scores.gather(-1, ids)
+        if norm_topk_prob:
+            routing = routing / routing.sum(-1, keepdim=True).clamp_min(1e-20)
+        if routed_scaling_factor != 1.0:
+            routing = routing * routed_scaling_factor
+        return (ids, routing) if mode == "topk_g1" else (ids, routing.square())
+
     if mode == "shortlist":
         values, ids = torch.topk(logits, k=shortlist_width, dim=-1)
         return ids, F.softmax(values, dim=-1).square()
@@ -158,7 +213,10 @@ def factor_calibration_selection(
             raise ValueError("the plan retains fewer than top_k experts")
         # A removed expert can never win a slot, so each token's top-k is its
         # top-k among retained experts and the softmax renormalizes over them.
+        full_logits = logits
         logits = logits.masked_fill(~retained.to(logits.device), -torch.inf)
+    else:
+        full_logits = logits
     values, ids = torch.topk(logits, k=min(int(top_k), experts), dim=-1)
     if mode == "topk_uniform":
         return ids, torch.ones_like(values)
@@ -166,7 +224,14 @@ def factor_calibration_selection(
     if norm_topk_prob:
         routing = F.softmax(values, dim=-1)
     else:
-        routing = F.softmax(logits, dim=-1).gather(-1, ids)
+        full_probability = F.softmax(full_logits, dim=-1)
+        if full_partition or preserve_mass:
+            routing = full_probability.gather(-1, ids)
+        else:
+            routing = F.softmax(logits, dim=-1).gather(-1, ids)
+        if preserve_mass:
+            target = full_probability.topk(min(int(top_k), experts), dim=-1).values.sum(-1, keepdim=True)
+            routing = routing * (target / routing.sum(-1, keepdim=True).clamp_min(1e-20))
     if mode == "topk_g1":
         return ids, routing
     return ids, routing.square()
@@ -622,8 +687,13 @@ class RoutedFunctionalSVDTier(nn.Module):
         return int(total)
 
 
-class Qwen3MoeHybridSVDBlock(nn.Module):
-    """Exact / heterogeneous ordinary-SVD / removed MoE block (Qwen3-MoE, Gemma 4)."""
+class Qwen3MoeHybridSVDBlock(SharedExpertMixin, nn.Module):
+    """Exact / heterogeneous ordinary-SVD / removed MoE block.
+
+    Qwen3-MoE, Gemma 4 and Kimi-Linear all land here. The Kimi-Linear shape
+    adds sigmoid routing with a selection bias, a routed scaling factor, and
+    an always-on shared expert that is kept at full rank and never removed.
+    """
 
     def __init__(
         self,
@@ -633,6 +703,9 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         top_k: int,
         norm_topk_prob: bool,
         *,
+        scoring: str = "softmax",
+        routed_scaling_factor: float = 1.0,
+        shared_intermediate_size: int = 0,
         activation: str = SILU,
         full_ids: torch.Tensor,
         tier_specs: Sequence[tuple[torch.Tensor, int, int]],
@@ -640,7 +713,7 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         device: torch.device | str,
     ) -> None:
         super().__init__()
-        # Expert nonlinearity: SiLU for Qwen3, GeLU-tanh for Gemma 4.
+        # Expert nonlinearity: SiLU for Qwen3 / Kimi-Linear, GeLU-tanh for Gemma 4.
         self.activation = str(activation)
         self._act = activation_code(self.activation)
         self.hidden_size = int(hidden_size)
@@ -648,6 +721,12 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         self.num_experts = int(num_experts)
         self.top_k = int(top_k)
         self.norm_topk_prob = bool(norm_topk_prob)
+        self.router_scoring = str(scoring)
+        self.routed_scaling_factor = float(routed_scaling_factor)
+        self.register_buffer("e_score_correction_bias", None, persistent=True)
+        self.init_shared_experts(
+            shared_intermediate_size, self.hidden_size, dtype=dtype, device=device
+        )
         self.full_experts = int(full_ids.numel())
         self.register_buffer("router_weights", torch.empty(
             num_experts, hidden_size, device=device, dtype=dtype
@@ -774,6 +853,14 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         # only the retained members of the original top-k and renormalize over
         # them, so no low-affinity substitute is pulled in.
         self.removed_policy = "reroute"
+        # Softmax denominator for a router WITHOUT top-k renormalisation (DeepSeek-V2).
+        # "kept" (default, bit-identical to before, and what row-slicing pruners such
+        # as REAP's prune.py do): softmax over the retained experts, so each removal
+        # scales every token's routed weights by 1/(1 - p_removed). "full": divide by
+        # the full router's partition function, so retained experts keep their
+        # original probabilities and only tokens that routed to a removed expert
+        # change. Renormalised and sigmoid routers ignore it.
+        self.removed_softmax = "kept"
         self._compute_dtype = dtype
 
     def bind_tier_views(self) -> None:
@@ -817,22 +904,79 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
             raise ValueError("full experts are exact and must not be discounted")
         self.routing_penalty.copy_(values)
 
+    def set_removed_softmax(self, mode: str) -> None:
+        if mode not in REMOVED_SOFTMAX_MODES:
+            raise ValueError(f"removed_softmax must be one of {REMOVED_SOFTMAX_MODES}, got {mode!r}")
+        self.removed_softmax = mode
+
+    def _full_router_stats(
+        self, inputs: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """`(log_partition, target_mass)` from the FULL router (removed rows included).
+
+        "full": `log_partition` = logsumexp of the full logits, so every retained
+        expert keeps the probability the original model gave it. "preserve": the same,
+        plus `target_mass` = the token's ORIGINAL top-k probability sum; the routed
+        weights are then rescaled to that sum, the no-renorm analogue of top-k
+        renormalisation (tokens that lost no expert are unchanged). Both None for
+        "kept", renormalised routers and sigmoid routers."""
+        mode = getattr(self, "removed_softmax", "kept")
+        if mode == "kept" or self.norm_topk_prob or self.router_scoring == SIGMOID:
+            return None, None
+        full = router_logits(inputs, self.router_weights, self.router_scoring, router_in_fp32(self))
+        log_partition = torch.logsumexp(full, dim=-1)
+        if mode != "preserve":
+            return log_partition, None
+        top = torch.topk(full, k=self.top_k, dim=-1).values
+        return log_partition, torch.exp(top - log_partition.unsqueeze(-1)).sum(-1)
+
+    def _log_partition(self, inputs: torch.Tensor) -> torch.Tensor | None:
+        """`[T]` logsumexp of the FULL router's logits when the block divides by the
+        original partition function, else None."""
+        return self._full_router_stats(inputs)[0]
+
     def set_removed_policy(self, policy: str) -> None:
         if policy not in ("reroute", "drop"):
             raise ValueError(f"removed_policy must be 'reroute' or 'drop', got {policy!r}")
         self.removed_policy = policy
 
+    def _kept_bias(self) -> torch.Tensor | None:
+        """Selection bias restricted to the retained experts, or None."""
+        bias = self.e_score_correction_bias
+        return None if bias is None else bias.index_select(0, self.selected_expert_ids)
+
     def _routing_weights(self, inputs: torch.Tensor):
         kept_router = self.router_weights.index_select(0, self.selected_expert_ids)
-        logits = F.linear(inputs, kept_router).float() - self.routing_penalty
-        values, slots = torch.topk(logits, k=self.top_k, dim=-1)
+        # The penalty is applied to the LOGIT under both scoring functions: it has
+        # to discourage an expert before selection, and sigmoid is monotone in the
+        # logit, so the ordering effect carries over (the magnitude does not --
+        # kappa is calibrated per scoring function, not shared).
+        logits = router_logits(inputs, kept_router, self.router_scoring, router_in_fp32(self)) - self.routing_penalty
         if self.removed_policy == "drop":
+            values = torch.topk(logits, k=self.top_k, dim=-1).values
+            slots = torch.topk(
+                logits if self.router_scoring != SIGMOID
+                else logits.sigmoid() + (
+                    0.0 if self._kept_bias() is None
+                    else self._kept_bias().to(logits).reshape(1, -1)
+                ),
+                k=self.top_k, dim=-1,
+            ).indices
             return self._drop_removed_weights(inputs, logits, values, slots)
-        if self.norm_topk_prob:
-            weights = F.softmax(values, dim=-1).to(inputs.dtype)
-        else:
-            weights = F.softmax(logits, dim=-1).gather(1, slots).to(inputs.dtype)
-        return weights, slots
+        log_partition, target_mass = self._full_router_stats(inputs)
+        weights, slots = topk_routing(
+            logits, self.top_k,
+            scoring=self.router_scoring,
+            bias=self._kept_bias(),
+            norm_topk_prob=self.norm_topk_prob,
+            routed_scaling_factor=self.routed_scaling_factor,
+            log_partition=log_partition,
+        )
+        if target_mass is not None:
+            # weights carry routed_scaling_factor; so does the target.
+            scale = target_mass.to(weights) * float(self.routed_scaling_factor)
+            weights = weights * (scale / weights.sum(-1).clamp_min(1e-20)).unsqueeze(-1)
+        return weights.to(inputs.dtype), slots
 
     def _drop_removed_weights(self, inputs, logits, values, slots):
         """Weights for "drop": zero every slot outside the ORIGINAL top-k.
@@ -841,12 +985,33 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         dropped slot just carries weight 0. A token whose whole original top-k
         was removed has nothing to keep and falls back to rerouting.
         """
-        full_logits = F.linear(inputs, self.router_weights).float()
-        original = torch.topk(full_logits, k=self.top_k, dim=-1).indices
+        full_logits = router_logits(inputs, self.router_weights, self.router_scoring, router_in_fp32(self))
+        bias = self.e_score_correction_bias
+        if self.router_scoring == SIGMOID:
+            full_scores = full_logits.sigmoid()
+            ranking = (
+                full_scores if bias is None
+                else full_scores + bias.to(full_scores).reshape(1, -1)
+            )
+        else:
+            ranking = full_logits
+        original = torch.topk(ranking, k=self.top_k, dim=-1).indices
         chosen = self.selected_expert_ids.index_select(0, slots.reshape(-1)).reshape(slots.shape)
         member = (chosen.unsqueeze(-1) == original.unsqueeze(1)).any(dim=-1)
         orphan = ~member.any(dim=-1, keepdim=True)
         member = member | orphan
+        if self.router_scoring == SIGMOID:
+            # Scores come from the PENALTY-ADJUSTED kept logits, matching what the
+            # softmax norm_topk_prob branch below does with `values` -- a dropped
+            # slot contributes nothing and the survivors renormalise over
+            # themselves. (`full_scores` is for selection only; using it here
+            # would quietly undo the routing penalty.)
+            scores = logits.sigmoid().gather(1, slots) * member
+            if self.norm_topk_prob:
+                scores = scores / scores.sum(1, keepdim=True).clamp_min(1e-20)
+            if self.routed_scaling_factor != 1.0:
+                scores = scores * self.routed_scaling_factor
+            return scores.to(inputs.dtype), slots
         if self.norm_topk_prob:
             weights = F.softmax(values.masked_fill(~member, float("-inf")), dim=-1)
         else:
@@ -891,6 +1056,9 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
                 token_ids,
                 expert_output * weights[token_ids, positions].unsqueeze(1),
             )
+        shared = self.shared_expert_forward(flat)
+        if shared is not None:
+            output = output + shared.to(output.dtype)
         return output.reshape(batch, sequence, hidden)
 
     def _cuda_grouped_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -917,6 +1085,9 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
             output = self._stream_overlap_forward(
                 flat, weights, token_offsets, sorted_token_ids, tokens, assignments
             )
+            shared = self.shared_expert_forward(flat)
+            if shared is not None:
+                output = output + shared.to(output.dtype)
             return output.to(x.dtype).reshape(batch, sequence, hidden)
 
         # Two launches per stage, not two per stage per tier. Every retained
@@ -946,6 +1117,11 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
                 output, intermediate, token_offsets, sorted_token_ids,
                 flat_weights, assignments,
             )
+        # The shared expert is dense over every token, so it stays outside the
+        # grouped matmul and is added into the same FP32 accumulator.
+        shared = self.shared_expert_forward(flat)
+        if shared is not None:
+            output = output + shared.to(output.dtype)
         return output.to(x.dtype).reshape(batch, sequence, hidden)
 
     # A subclass whose full-expert steps allocate their own buffers cannot use the
@@ -1113,6 +1289,7 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         factor_calibration: str = "shortlist",
         factor_output_metric: str = "none",
         retained_ids: Sequence[int] | None = None,
+        removed_softmax: str = "kept",
     ) -> dict:
         gate_weights = full_block.gate_proj_stacked
         up_weights = full_block.up_proj_stacked
@@ -1147,7 +1324,11 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
                 batch = calibration_hidden[start : start + int(routing_batch_size)].to(
                     device=device, dtype=dtype
                 )
-                logits.append(F.linear(batch, full_block.router_weights).float().cpu())
+                logits.append(router_logits(
+                    batch, full_block.router_weights,
+                    str(getattr(full_block, "router_scoring", "softmax")),
+                    router_in_fp32(full_block),
+                ).cpu())
             logits = torch.cat(logits)
             retained = None
             if retained_ids is not None:
@@ -1168,6 +1349,15 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
                 norm_topk_prob=bool(full_block.norm_topk_prob),
                 router_candidates=int(router_candidates),
                 retained=retained,
+                scoring=str(getattr(full_block, "router_scoring", "softmax")),
+                bias=getattr(full_block, "e_score_correction_bias", None),
+                routed_scaling_factor=float(
+                    getattr(full_block, "routed_scaling_factor", 1.0)
+                ),
+                # The weight the deployed block applies: under removed_softmax
+                # "full" a retained expert keeps exp(l) / Z_full.
+                full_partition=str(removed_softmax) in ("full", "preserve"),
+                preserve_mass=str(removed_softmax) == "preserve",
             )
 
         # One Gram for the whole layer, pooled over every calibration token. This
@@ -1181,7 +1371,13 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         # "layer_only" is SVD-LLM's granularity: ONE covariance per layer, used by
         # every expert, with no per-expert conditioning at all. alpha = 1 makes the
         # blend return the target unchanged.
-        shrink_alpha = 1.0 if str(gram_shrink_mode) == "layer_only" else "auto"
+        # "diagonal_fullrank": diagonal target, but an expert whose Gram is rank
+        # deficient (N_eff < d) uses the pure diagonal metric.
+        shrink_alpha = (
+            1.0 if str(gram_shrink_mode) == "layer_only"
+            else "fullrank" if str(gram_shrink_mode) == "diagonal_fullrank"
+            else "auto"
+        )
         if gram_metric and calibration_hidden is not None and (
             str(gram_shrink_mode) in ("layer", "layer_only")
         ):
@@ -1305,13 +1501,32 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
             experts,
             int(full_block.top_k),
             bool(full_block.norm_topk_prob),
+            scoring=str(getattr(full_block, "router_scoring", "softmax")),
+            routed_scaling_factor=float(
+                getattr(full_block, "routed_scaling_factor", 1.0)
+            ),
             activation=str(getattr(full_block, "activation", SILU)),
+            shared_intermediate_size=int(
+                getattr(full_block, "shared_intermediate_size", 0)
+            ),
             full_ids=full_tensor,
             tier_specs=tensor_specs,
             dtype=dtype,
             device=device,
         )
         block.router_weights.copy_(full_block.router_weights.to(dtype=dtype))
+        block.router_fp32 = router_in_fp32(full_block)
+        source_bias = getattr(full_block, "e_score_correction_bias", None)
+        if source_bias is not None:
+            block.e_score_correction_bias = source_bias.detach().clone().to(
+                device=device, dtype=torch.float32
+            )
+        # Pinned at full rank: copied across verbatim, never factorised.
+        if int(getattr(full_block, "shared_intermediate_size", 0)):
+            for name in ("shared_gate", "shared_up", "shared_down"):
+                getattr(block, name).copy_(
+                    getattr(full_block, name).detach().to(device=device, dtype=dtype)
+                )
         block.full_gate = nn.Parameter(gate_weights.index_select(0, full_tensor).clone())
         block.full_up = nn.Parameter(up_weights.index_select(0, full_tensor).clone())
         block.full_down = nn.Parameter(down_weights.index_select(0, full_tensor).clone())
@@ -1369,6 +1584,7 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         down_compensation: bool = False,
         factor_calibration: str = "shortlist",
         factor_output_metric: str = "none",
+        removed_softmax: str = "kept",
     ) -> "Qwen3MoeHybridSVDBlock":
         state = cls.build_factor_state(
             full_block,
@@ -1392,6 +1608,7 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
             retained_ids=[int(value) for value in full_ids] + [
                 int(value) for ids, _, _ in tier_specs for value in ids
             ],
+            removed_softmax=removed_softmax,
         )
         return cls.from_factor_state(
             full_block,
@@ -1401,11 +1618,19 @@ class Qwen3MoeHybridSVDBlock(nn.Module):
         )
 
     def expert_parameter_count(self) -> int:
+        """Every expert parameter the block holds, shared expert included.
+
+        The shared expert is counted on both sides of the ratio below: it is
+        pinned at full rank, so leaving it out of the denominator would quote a
+        compression the deployed block does not have.
+        """
         full = sum(int(parameter.numel()) for parameter in (
             self.full_gate, self.full_up, self.full_down
         ))
-        return full + sum(tier.expert_parameter_count() for tier in self.svd_tiers)
+        return (full + sum(tier.expert_parameter_count() for tier in self.svd_tiers)
+                + self.shared_parameter_count())
 
     def expert_parameter_ratio(self) -> float:
-        original = self.num_experts * 3 * self.hidden_size * self.intermediate_size
+        original = (self.num_experts * 3 * self.hidden_size * self.intermediate_size
+                    + self.shared_parameter_count())
         return float(self.expert_parameter_count() / original)

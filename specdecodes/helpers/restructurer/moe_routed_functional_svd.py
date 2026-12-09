@@ -175,6 +175,22 @@ class MoERoutedFunctionalSVDRestructurer:
             return 0
         with open(structure_config["plan_path"]) as handle:
             plan = json.load(handle)
+        # A plan priced under one softmax denominator and deployed under the other
+        # misprices every removal on a non-renormalised router. Plans that never
+        # recorded it (REAP, older plans) are convention-free here.
+        planned_softmax = plan.get("meta", {}).get("removed_softmax")
+        deployed_softmax = str(structure_config.get("removed_softmax", "kept"))
+        if (str(planned_softmax), deployed_softmax) == ("full", "preserve"):
+            # Deploy-time ablation: same removal set, but tokens that lost an expert
+            # get their routed weights rescaled to the original top-k sum, which the
+            # planner (full) did not price.
+            logging.warning("removed_softmax=preserve on a plan priced with 'full' "
+                            "(deploy-time ablation; removals priced without the rescale)")
+        elif planned_softmax is not None and str(planned_softmax) != deployed_softmax:
+            raise ValueError(
+                f"plan was priced with removed_softmax={planned_softmax!r} but the "
+                f"recipe deploys removed_softmax={deployed_softmax!r}"
+            )
         factors_dir = structure_config.get("factors_dir")
         factor_metadata = None
         if factors_dir:
@@ -335,6 +351,9 @@ class MoERoutedFunctionalSVDRestructurer:
                         down_compensation=down_compensation,
                         factor_calibration=factor_calibration,
                         factor_output_metric=factor_output_metric,
+                        # Factors are fitted before set_removed_softmax below, so
+                        # the calibration weights need the mode here too.
+                        removed_softmax=str(structure_config.get("removed_softmax", "kept")),
                     )
             if str(structure_config.get("tier_output_ablation", "none")) == "zero":
                 # Every low-rank expert's output factor lives in this one store,
@@ -360,6 +379,14 @@ class MoERoutedFunctionalSVDRestructurer:
                 })
                 if layer_index == 0:
                     logging.warning("tier_routing_penalty=%s (off-plan routing)", tier_penalty)
+            removed_softmax = str(structure_config.get("removed_softmax", "kept"))
+            if removed_softmax != "kept":
+                compact.set_removed_softmax(removed_softmax)
+                if layer_index == 0:
+                    logging.warning("removed_softmax=%s (retained experts keep the full router's "
+                                    "softmax denominator%s)", removed_softmax,
+                                    "; hit tokens rescaled to their original top-k sum"
+                                    if removed_softmax == "preserve" else "")
             removed_policy = str(structure_config.get("removed_policy", "reroute"))
             if removed_policy != "reroute":
                 compact.set_removed_policy(removed_policy)

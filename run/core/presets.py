@@ -1,5 +1,6 @@
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, GPTQConfig
+from transformers import AutoModelForCausalLM, GPTQConfig
+from specdecodes.helpers.model_store import load_tokenizer, resolve_model_path
 from specdecodes.models.utils.cache_utils import create_kv_cache
 from specdecodes.models.utils.utils import DraftParams
 from .registry import ModelRegistry
@@ -119,11 +120,11 @@ def eagle_load_draft_model(builder, target_model, tokenizer, draft_model_path):
     return draft_model
 
 def quant_load_model(builder, model_path):
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    tokenizer = load_tokenizer(model_path)
     # Use CPU if an offloader is provided via recipe; otherwise use the desired device.
     # Defaulting to behavior extracted from original other_quant.py
     model = AutoModelForCausalLM.from_pretrained(
-        model_path,
+        resolve_model_path(model_path),
         attn_implementation="sdpa",
         device_map="auto",
         quantization_config=GPTQConfig(bits=4, backend="triton")

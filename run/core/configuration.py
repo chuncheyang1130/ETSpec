@@ -10,6 +10,10 @@ class AppConfig:
     vram_limit_gb: Optional[int] = None
     seed: int = 0
     device: str = "cuda:0"
+    # With a multi-GPU `device` (balanced, ...): after loading and compressing, move the
+    # model onto this one GPU (e.g. "cuda:0") and run there, which allows torch.compile.
+    # For compressed models that fit one GPU, e.g. GLM-4.5-Air b25/b50 on an H200.
+    consolidate_device: Optional[str] = None
     dtype: torch.dtype = torch.float16
     
     # Model paths

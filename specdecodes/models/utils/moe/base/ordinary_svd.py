@@ -62,6 +62,30 @@ def gram_shrinkage_coefficient(
     return float(d / (d + n_eff))
 
 
+def gram_fullrank_shrinkage_coefficient(
+    weights: torch.Tensor,
+    input_features: int,
+) -> float:
+    """``gram_shrinkage_coefficient`` with a hard full-rank gate (2026-11-10).
+
+    A ``d x d`` sample Gram from ``N_eff < d`` effective samples is rank
+    deficient, so the expert falls back to the pure diagonal metric (alpha = 1);
+    from ``N_eff >= d`` on it is the usual ``d / (d + N_eff)`` blend.  The gate
+    has no free parameter: it is the point where the estimate becomes full rank.
+    Motivation: soft shrinkage still lost on Gemma-4 b25, where most tiered
+    experts see fewer routed tokens than input dimensions.
+    """
+
+    w = weights.detach().double().flatten()
+    total = float(w.sum())
+    energy = float(w.square().sum())
+    if total <= 0 or energy <= 0:
+        return 1.0
+    n_eff = total * total / energy
+    d = float(int(input_features))
+    return 1.0 if n_eff < d else float(d / (d + n_eff))
+
+
 @torch.no_grad()
 def shrink_gram_to_diagonal(
     gram: torch.Tensor,
@@ -150,11 +174,16 @@ def input_metric_from_samples(
     if not gram:
         return (w.unsqueeze(1) * x.square()).sum(0)
     metric = (x * w.unsqueeze(1)).t() @ x
-    alpha = (
-        gram_shrinkage_coefficient(w, int(x.shape[1]))
-        if isinstance(shrinkage, str)
-        else float(shrinkage)
-    )
+    if isinstance(shrinkage, str):
+        # "fullrank": diagonal unless this expert's Gram is full rank; "auto": soft.
+        coefficient = (
+            gram_fullrank_shrinkage_coefficient
+            if shrinkage == "fullrank"
+            else gram_shrinkage_coefficient
+        )
+        alpha = coefficient(w, int(x.shape[1]))
+    else:
+        alpha = float(shrinkage)
     return shrink_gram_to_diagonal(metric, alpha, shrinkage_target)
 
 

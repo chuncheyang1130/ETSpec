@@ -27,6 +27,7 @@ class Recipe(BaseRecipe):
         tier_output_ablation: str = "none",
         tier_routing_penalty: dict | None = None,
         removed_policy: str = "reroute",
+        removed_softmax: str = "kept",
         inductor_cc: str | None = None,
         inductor_cxx: str | None = None,
     ) -> None:
@@ -93,6 +94,12 @@ class Recipe(BaseRecipe):
         if removed_policy not in ("reroute", "drop"):
             raise ValueError(f"removed_policy must be 'reroute' or 'drop', got {removed_policy!r}")
         self.config["removed_policy"] = str(removed_policy)
+        # Softmax denominator after removal, for routers without top-k
+        # renormalisation (DeepSeek-V2): "kept" = over retained experts (row
+        # slicing, REAP's prune.py), "full" = the original partition function.
+        if removed_softmax not in ("kept", "full", "preserve"):
+            raise ValueError(f"removed_softmax must be 'kept', 'full' or 'preserve', got {removed_softmax!r}")
+        self.config["removed_softmax"] = str(removed_softmax)
         if router_candidates is not None:
             self.config["router_candidates"] = int(router_candidates)
 

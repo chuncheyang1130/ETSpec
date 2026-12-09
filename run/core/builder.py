@@ -5,7 +5,8 @@ from typing import Any, Optional, TYPE_CHECKING
 from types import SimpleNamespace
 
 import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoModelForCausalLM
+from specdecodes.helpers.model_store import MULTI_GPU_DEVICE_MAPS, load_tokenizer, resolve_model_path
 from specdecodes.models.utils.cache_utils import create_kv_cache
 from specdecodes.models.generators.naive import NaiveGenerator
 from .router import run_app
@@ -69,6 +70,10 @@ class GeneratorPipelineBuilder:
                 cuda_device = torch.device(f"cuda:{self.device}")
             elif isinstance(self.device, str) and self.device.startswith("cuda"):
                 cuda_device = torch.device(self.device)
+            elif self.device in MULTI_GPU_DEVICE_MAPS:
+                # Model split over every visible GPU (e.g. GLM-4.5-Air on 2x H200): the
+                # first GPU holds the embeddings, so it is the "current" device for inputs.
+                cuda_device = torch.device("cuda:0")
 
         if cuda_device is not None:
             torch.cuda.set_device(cuda_device)
@@ -91,14 +96,16 @@ class GeneratorPipelineBuilder:
         if entry and entry.load_model_fn:
             return entry.load_model_fn(self, model_path)
 
-        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        tokenizer = load_tokenizer(model_path)
         eos_token = getattr(self.config, "eos_token", None)
         if eos_token:
             tokenizer.eos_token = eos_token
         # Use CPU if an offloader is provided via recipe; otherwise use the desired device.
         device_map = 'cpu' if (self.recipe and self.recipe.offloader) else self.device
+        if device_map in MULTI_GPU_DEVICE_MAPS:
+            logging.info("Splitting %s over %d GPUs (device_map=%s)", model_path, torch.cuda.device_count(), device_map)
         model = AutoModelForCausalLM.from_pretrained(
-            model_path,
+            resolve_model_path(model_path),
             torch_dtype=self.dtype,
             low_cpu_mem_usage=True,
             device_map=device_map,
@@ -459,6 +466,8 @@ class GeneratorPipelineBuilder:
             if target_config and target_config.get("quant_config"):
                 self.recipe.apply_quantization(model, target_config["quant_config"], self.dtype, self.device)
 
+            self._consolidate_on_one_gpu(model, draft_model)
+
             # Then apply offloading
             if draft_model and draft_config and draft_config.get("device_map"):
                 self.recipe.apply_offloading(draft_model.model, draft_config["device_map"])
@@ -467,6 +476,24 @@ class GeneratorPipelineBuilder:
 
         return model, draft_model, tokenizer
     
+    def _consolidate_on_one_gpu(self, model, draft_model):
+        """`consolidate_device`: the model was split over GPUs only to load and compress it.
+        Move it onto that one GPU, and make it the device for everything built after this
+        (KV cache, inputs, compile)."""
+        target = getattr(self, "consolidate_device", None)
+        if target is None or self.device not in MULTI_GPU_DEVICE_MAPS:
+            return
+        if draft_model is not None:
+            raise ValueError("consolidate_device does not support a draft model (it shares the target's weights)")
+        from specdecodes.helpers.model_store import consolidate_on_device
+
+        consolidate_on_device(model, target)
+        self.device = target
+        torch.cuda.set_device(torch.device(target))
+        used = {i: torch.cuda.memory_allocated(i) / 2**30 for i in range(torch.cuda.device_count())}
+        logging.info("Consolidated the compressed model on %s (allocated GiB per GPU: %s)", target,
+                     {i: round(v, 1) for i, v in used.items()})
+
     def build_generator_pipeline(self, model, draft_model, tokenizer):
         """
         Build the generator pipeline using pre-built model, draft_model, and tokenizer.

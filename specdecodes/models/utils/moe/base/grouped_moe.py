@@ -96,4 +96,14 @@ class GroupedMoEForward:
             topk_weights.reshape(-1), T, k,
         )
 
+        # ================================================
+        # 5. Shared expert (Kimi-Linear only): one dense MLP over
+        #    EVERY token, added unweighted. No-op on architectures without one.
+        # ================================================
+        shared = getattr(self, "shared_expert_forward", None)
+        if shared is not None:
+            contribution = shared(x_flat)
+            if contribution is not None:
+                out = out + contribution.to(out.dtype)
+
         return out.view(bsz, seq_len, hidden)

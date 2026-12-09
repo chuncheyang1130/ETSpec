@@ -65,16 +65,16 @@ def _is_qwen3_moe_block(module: nn.Module) -> bool:
     """True for any MoE block the stack recognises -- HF or a swap variant.
 
     Kept under its original name because thirteen modules import it. The
-    architecture table itself now lives in `moe_arch`, so Qwen3-MoE and the
-    Gemma 4 adapter are both matched here, and the stacked family is matched too
-    so the mass tracker installs on an already-reduced target (it reruns the
-    *full* router, so mass still covers every expert).
+    architecture table itself now lives in `moe_arch`, so Qwen3-MoE, Kimi-Linear
+    and the Gemma 4 adapter are all matched here, and the stacked family
+    is matched too so the mass tracker installs on an already-reduced target
+    (it reruns the *full* router, so mass still covers every expert).
     """
     return is_moe_block(module)
 
 
 def _compute_router_logits(module: nn.Module, flat: torch.Tensor) -> torch.Tensor:
-    """Raw `[tokens, E]` router logits, before the softmax."""
+    """Raw `[tokens, E]` router logits, before any scoring function."""
     return F.linear(flat, router_weight(module).to(flat.dtype))
 
 
@@ -165,7 +165,8 @@ def _make_tracker_hook(block: nn.Module):
                 return
             flat = flat[token_mask]
 
-        # Routing mass: softmax top-k, renormalized like the block itself.
+        # Routing mass in the block's OWN scoring function: softmax for Qwen3,
+        # sigmoid + selection bias + `routed_scaling_factor` for Kimi-Linear.
         topk_idx, topk_vals = compute_routing(module, flat)
 
         if getattr(module, _TRACKER_STASH_MODE, False):

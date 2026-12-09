@@ -608,8 +608,11 @@ class LayerFunctionalTrace:
 
 
 # Units a streaming trace can price per-token damage in. "energy" is the squared
-# L2 norm of the routed output error; "amplitude" is its L2 norm.
-DAMAGE_UNITS = ("energy", "amplitude")
+# L2 norm of the routed output error; "amplitude" is its L2 norm;
+# "relative_amplitude" divides that norm by the token's own MoE-output norm
+# (floored), the unit that reaches the residual stream when the MoE output is
+# RMS-normalised before the residual add (Gemma 4's post_feedforward_layernorm_2).
+DAMAGE_UNITS = ("energy", "amplitude", "relative_amplitude")
 
 
 class LayerIndependentActionTrace:
@@ -2509,7 +2512,7 @@ def build_distortion_risk_traces(
                 "all layers must share one damage_unit; "
                 f"{trace.name} is {trace.damage_unit!r}"
             )
-        amplitude = trace.damage_unit == "amplitude"
+        amplitude = trace.damage_unit != "energy"
         if amplitude and float(margin_proxy_weight) > 0:
             raise ValueError(
                 f"{trace.name}: margin_proxy_weight mixes in sqrt(damage), but "
@@ -2951,10 +2954,17 @@ def build_mean_loss_traces(
     *,
     propagation_factors: Mapping[str, Mapping[str, torch.Tensor]] | None = None,
     damage_reference: str = "layer_mean",
-    frequency_power: float = 0.0,
+    frequency_power: float | Mapping[str, float] = 0.0,
+    frequency_counts: Mapping[str, torch.Tensor] | None = None,
+    frequency_one_sided: bool = False,
+    frequency_pivot: str = "mean",
+    frequency_actions: str = "all",
+    frequency_mix: float = 0.0,
+    root: bool = False,
     epsilon: float = 1e-12,
     tier_price: float = 1.0,
     tier_price_scale: Mapping[str, Sequence[float]] | None = None,
+    min_relative_usage: float = 0.0,
 ) -> tuple[list[LayerIndependentActionTrace], dict[str, dict[str, torch.Tensor]]]:
     """Price every expert action by its mean contribution loss per activation.
 
@@ -2987,6 +2997,39 @@ def build_mean_loss_traces(
     opposite failure (deleting rare specialists, which cost 9.15 points), so it
     is a sweep, not a default.
 
+    ``frequency_counts`` maps a layer name to per-expert top-k counts that replace
+    the trace's own active counts in that alpha scale only (the per-activation
+    price is unchanged), applied to every category. It lets the traffic come from a
+    slice of the calibration tokens, e.g. only those inside code fences, whose
+    traffic tracks HE/MBPP traffic at Spearman 0.646 on Qwen3 vs 0.483 for all
+    calibration tokens. Ignored when alpha is 0.
+
+    ``frequency_one_sided`` clamps that scale at 1 from below, so alpha only
+    raises the price of experts busier than the layer mean and leaves every
+    other expert at its per-activation price. Two-sided alpha also discounts the
+    quiet experts; on Qwen3 b25 that deletes the experts serving digits inside
+    code (their calibration tokens' summed damage rises from ~50 to ~87 at
+    alpha 0.5, benchmark digit NLL 0.086 -> 0.164) while Gemma needed the busy
+    experts covered. Ignored when alpha is 0.
+
+    ``frequency_pivot`` is the layer statistic the counts are divided by:
+    ``"mean"`` or ``"median"``. Two-sided alpha only reweights within a layer, so
+    the pivot changes nothing there beyond the small cross-layer budget slack.
+    One-sided, it decides who is raised: traffic is skewed (median/mean 0.66 on
+    Qwen3, 0.32 on Gemma coding256), so the mean raises the top 36% / 27% of
+    experts and the median raises the top half, each by (mean/median)^alpha more.
+    ``"none"`` (two-sided alpha only) divides by nothing: with ``root`` and alpha
+    0.5 the price is sqrt(sum_t d_t) / Ybar_l, the total norm without the
+    1/sqrt(nbar_l) factor (user test 2026-11-25). nbar_l = k N / E is the same in
+    every layer of a model, so this should only rescale every price.
+
+    ``root`` (energy traces only) prices the Frobenius norm of the expert's
+    weighted error matrix per activation, sqrt(mean_t (g_t||f_t - fhat_t||)^2)
+    = ||G E||_F / sqrt(n), relative to the layer's RMS MoE output -- the same
+    norm the g^2-weighted SVD minimises. Frequency then reads as how much of the
+    token count the norm keeps: alpha 0 is ||G E||_F / sqrt(n), alpha 0.5 is
+    the raw ||G E||_F over every calibration token (up to a layer constant).
+
     Otherwise deliberately nothing else: no tail term, no shrinkage, no
     uncertainty inflation, no tier price. Frequency weighting was
     measured to delete rare specialists (-9.15 human-eval points at budget
@@ -3010,6 +3053,14 @@ def build_mean_loss_traces(
     refined against the expert's true output, whose measured damage ratio to
     the traced factors is layer- and rank-dependent. Layers absent from the
     mapping keep scale 1.
+
+    ``min_relative_usage`` removes the experts the calibration barely sees: one
+    whose top-k token count (summed over categories) is non-zero but below this
+    fraction of its layer's mean count gets price 0 for every action, so the
+    allocator removes it first and it never holds a ``min_retained_experts``
+    slot. Measured on Qwen3 and Gemma 4 coding256, 0.01 (~50 tokens) is where the
+    prompt-bootstrap CV of the price flattens out (>8% below it, 2-6% above) and
+    covers 0.01-0.03% of a layer's traffic. 0 is an exact no-op.
     """
 
     traces = list(traces)
@@ -3025,6 +3076,16 @@ def build_mean_loss_traces(
         raise ValueError("epsilon must be positive")
     if not float(tier_price) > 0:
         raise ValueError(f"tier_price must be positive, got {tier_price}")
+    if frequency_pivot not in ("mean", "median", "none"):
+        raise ValueError(
+            f"frequency_pivot must be 'mean', 'median' or 'none', got {frequency_pivot!r}"
+        )
+    if frequency_pivot == "none" and (frequency_one_sided or frequency_mix):
+        raise ValueError("frequency_pivot 'none' is for two-sided frequency_power only")
+    if frequency_actions not in ("all", "removal"):
+        raise ValueError(
+            f"frequency_actions must be 'all' or 'removal', got {frequency_actions!r}"
+        )
     unit = getattr(traces[0], "damage_unit", "energy")
     converted = []
     diagnostics: dict[str, dict[str, torch.Tensor]] = {}
@@ -3056,13 +3117,57 @@ def build_mean_loss_traces(
         mean_loss = trace.raw_action_numerator.double() / (
             active.clamp_min(1.0) * reference.unsqueeze(0)
         ).unsqueeze(1)
-        alpha = float(frequency_power)
-        if alpha:
-            counts = active.clamp_min(1.0)
+        if root:
+            if unit != "energy":
+                raise ValueError(
+                    "root (per-activation Frobenius) needs energy traces, whose "
+                    f"numerator is sum_t (g||f - fhat||)^2; got {unit!r}"
+                )
+            mean_loss = mean_loss.clamp_min(0.0).sqrt()
+        # A mapping gives each layer its own alpha (e.g. from that layer's routing-tail
+        # steepness); layers missing from it are frequency-blind.
+        if isinstance(frequency_power, Mapping):
+            alpha = float(frequency_power.get(trace.name, 0.0))
+        else:
+            alpha = float(frequency_power)
+        mix = float(frequency_mix)
+        if alpha and mix:
+            raise ValueError("frequency_power and frequency_mix are exclusive")
+        if not 0.0 <= mix <= 1.0:
+            raise ValueError(f"frequency_mix must lie in [0, 1], got {mix}")
+        if alpha or mix:
+            counts = active
+            if frequency_counts is not None:
+                if trace.name not in frequency_counts:
+                    raise ValueError(f"missing frequency counts for {trace.name}")
+                counts = torch.as_tensor(
+                    frequency_counts[trace.name], dtype=torch.float64
+                ).reshape(-1, 1).expand_as(active)
+            counts = counts.clamp_min(1.0)
             # Per layer and category, so the price keeps its units and alpha is
             # purely a within-layer reweighting.
-            scale = (counts / counts.mean(dim=0, keepdim=True)).pow(alpha)
-            mean_loss = mean_loss * scale.unsqueeze(1)
+            if frequency_pivot == "median":
+                pivot = torch.quantile(counts, 0.5, dim=0, keepdim=True)
+            elif frequency_pivot == "none":
+                pivot = torch.ones_like(counts[:1])
+            else:
+                pivot = counts.mean(dim=0, keepdim=True)
+            if mix:
+                # Arithmetic blend of the two natural errors: (1 - w) x the mean
+                # loss per activation + w x the expected loss per token (the
+                # traffic-weighted total, in the same per-activation units). Quiet
+                # experts keep >= (1 - w) of their price; busy ones rise linearly.
+                scale = (1.0 - mix) + mix * (counts / pivot)
+            else:
+                scale = (counts / pivot).pow(alpha)
+            if frequency_one_sided:
+                scale = scale.clamp_min(1.0)
+            if frequency_actions == "removal":
+                # Only the removal column: a removed expert's tokens leave it
+                # (reroute), a rank-cut expert still answers them.
+                mean_loss[:, 0, :] = mean_loss[:, 0, :] * scale
+            else:
+                mean_loss = mean_loss * scale.unsqueeze(1)
         mean_loss[:, -1, :] = 0.0
 
         svd_factor = torch.ones(categories, dtype=torch.float64)
@@ -3112,6 +3217,15 @@ def build_mean_loss_traces(
             price[:, action, :] = torch.minimum(
                 price[:, action, :], price[:, action - 1, :]
             )
+        if float(min_relative_usage) > 0:
+            usage = active.sum(dim=1)
+            rare = (usage > 0) & (usage < float(min_relative_usage) * usage.mean())
+            price[rare] = 0.0
+            if bool(rare.any()):
+                logging.info(
+                    "%s: %d experts below %.4g x mean usage priced at zero (removed)",
+                    trace.name, int(rare.sum()), float(min_relative_usage),
+                )
         converted.append(
             LayerIndependentActionTrace(
                 name=trace.name,
@@ -3229,6 +3343,20 @@ def _prefer_candidate(
 
 
 @torch.no_grad()
+def _retained_floor(min_retained_experts, name: str) -> int:
+    """Per-layer retention floor: an int for every layer, or a {layer name: int} map
+    (layers missing from it have no floor beyond top_k)."""
+    if isinstance(min_retained_experts, Mapping):
+        return int(min_retained_experts.get(name, 0))
+    return int(min_retained_experts)
+
+
+def _min_retained_any_negative(min_retained_experts) -> bool:
+    if isinstance(min_retained_experts, Mapping):
+        return any(int(v) < 0 for v in min_retained_experts.values())
+    return int(min_retained_experts) < 0
+
+
 def greedy_global_downgrade(
     traces: Sequence[LayerFunctionalTrace],
     *,
@@ -3241,7 +3369,7 @@ def greedy_global_downgrade(
     token_reduction: str = "energy",
     token_energy_floor_ratio: float = 0.05,
     layer_reduction: str = "energy",
-    min_retained_experts: int = 0,
+    min_retained_experts: int | Mapping[str, int] = 0,
     min_layer_memory_ratio: float = 0.0,
     max_layer_relative_distortion: float | None = None,
 ) -> FunctionalCompressionPlan:
@@ -3263,7 +3391,7 @@ def greedy_global_downgrade(
         raise ValueError("all traces must use the same category ordering")
     if len({trace.name for trace in traces}) != len(traces):
         raise ValueError("trace names must be unique")
-    if int(min_retained_experts) < 0:
+    if _min_retained_any_negative(min_retained_experts):
         raise ValueError("min_retained_experts must be nonnegative")
     if not (0 <= float(min_layer_memory_ratio) <= 1):
         raise ValueError("min_layer_memory_ratio must be in [0, 1]")
@@ -3323,7 +3451,7 @@ def greedy_global_downgrade(
         for trace in traces:
             current_plan = plans[trace.name]
             retained = int((current_plan != 0).sum().item())
-            retained_floor = max(trace.top_k, int(min_retained_experts))
+            retained_floor = max(trace.top_k, _retained_floor(min_retained_experts, trace.name))
             current_layer_memory = trace.memory(current_plan)
             current_components = _layer_objective_components(
                 reports[trace.name], layer_reduction=layer_reduction
@@ -3492,7 +3620,7 @@ def cached_greedy_global_downgrade(
     token_reduction: str = "energy",
     token_energy_floor_ratio: float = 0.05,
     layer_reduction: str = "energy",
-    min_retained_experts: int = 0,
+    min_retained_experts: int | Mapping[str, int] = 0,
     min_layer_memory_ratio: float = 0.0,
     max_layer_relative_distortion: float | None = None,
     min_layer_routed_mass: float = 0.0,
@@ -3532,7 +3660,7 @@ def cached_greedy_global_downgrade(
         raise ValueError("all traces must use the same category ordering")
     if len({trace.name for trace in traces}) != len(traces):
         raise ValueError("trace names must be unique")
-    if int(min_retained_experts) < 0:
+    if _min_retained_any_negative(min_retained_experts):
         raise ValueError("min_retained_experts must be nonnegative")
     if not (0 <= float(min_layer_memory_ratio) <= 1):
         raise ValueError("min_layer_memory_ratio must be in [0, 1]")
@@ -3602,7 +3730,7 @@ def cached_greedy_global_downgrade(
     def build_candidates(trace: LayerFunctionalTrace):
         current = plans[trace.name]
         retained = int((current != 0).sum().item())
-        retained_floor = max(trace.top_k, int(min_retained_experts))
+        retained_floor = max(trace.top_k, _retained_floor(min_retained_experts, trace.name))
         current_layer_memory = trace.memory(current)
         mass_floor = layer_mass.get(trace.name)
         retained_mass = (

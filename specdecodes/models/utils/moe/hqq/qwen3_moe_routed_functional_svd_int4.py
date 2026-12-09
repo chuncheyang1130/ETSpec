@@ -122,6 +122,7 @@ class Qwen3MoeHybridSVDInt4Block(Qwen3MoeHybridSVDBlock):
         block.router_weights.copy_(source.router_weights)
         block.routing_penalty.copy_(source.routing_penalty)
         block.removed_policy = source.removed_policy
+        block.removed_softmax = getattr(source, "removed_softmax", "kept")
 
         def quantize(prefix: str, weight: torch.Tensor):
             if weight.shape[-1] % group_size:

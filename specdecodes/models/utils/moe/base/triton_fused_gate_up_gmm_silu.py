@@ -229,20 +229,21 @@ def triton_fused_gate_up_gmm_silu(
         triton.cdiv(IM, BLOCK_IM),
     )
 
-    _fused_gate_up_gmm_silu[grid](
-        x, w_gate, w_up,
-        active_experts, token_offsets, sorted_token_ids,
-        out,
-        T, IM, H, top_k,
-        x.stride(0), x.stride(1),
-        w_gate.stride(0), w_gate.stride(1), w_gate.stride(2),
-        w_up.stride(0), w_up.stride(1), w_up.stride(2),
-        out.stride(0), out.stride(1),
-        BLOCK_T=BLOCK_T,
-        BLOCK_IM=BLOCK_IM,
-        BLOCK_H=BLOCK_H,
-        ACT=act,
-    )
+    with torch.cuda.device(x.device):   # launch on the tensors' GPU (multi-GPU models)
+        _fused_gate_up_gmm_silu[grid](
+            x, w_gate, w_up,
+            active_experts, token_offsets, sorted_token_ids,
+            out,
+            T, IM, H, top_k,
+            x.stride(0), x.stride(1),
+            w_gate.stride(0), w_gate.stride(1), w_gate.stride(2),
+            w_up.stride(0), w_up.stride(1), w_up.stride(2),
+            out.stride(0), out.stride(1),
+            BLOCK_T=BLOCK_T,
+            BLOCK_IM=BLOCK_IM,
+            BLOCK_H=BLOCK_H,
+            ACT=act,
+        )
 
     return out
 

@@ -30,7 +30,7 @@ def create_kv_cache(
         dtype = getattr(torch, dtype)
 
     if cache_implementation == "dynamic":
-        cache = TreeDynamicCache()
+        cache = TreeDynamicCache(config)
     elif cache_implementation == "static":
         if config is None:
             raise ValueError("config must be provided for static cache")
@@ -67,9 +67,21 @@ class KVManager:
         self.cache.reset()
         self.seq_len = 0
 
+def _has_linear_attention(config: Optional[PretrainedConfig]) -> bool:
+    if config is None:
+        return False
+    layer_types = getattr(config.get_text_config(decoder=True), "layer_types", None) or ()
+    return "linear_attention" in layer_types
+
+
 class TreeDynamicCache(DynamicCache):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, config: Optional[PretrainedConfig] = None) -> None:
+        # A config-less DynamicCache grows plain attention layers lazily, which cannot
+        # hold linear-attention (Kimi-Linear KDA) conv/recurrent state, so those models
+        # get their layer types up front. Every other model keeps the lazy layers the
+        # shipped calibrations were made with (a config would, e.g., turn Gemma's
+        # sliding layers into windowed caches).
+        super().__init__(config=config if _has_linear_attention(config) else None)
         
     def crop(self, start: int, end: Optional[int] = None, dim: int = 2) -> None:
         """Crop the past key/values up to a new `max_length` (negative removes from the end)."""

@@ -134,17 +134,18 @@ def fused_gate_up_gmm_silu_store(
         return
     BLOCK_T, BLOCK_IM, BLOCK_H = 16, 128, 128
     grid = (num_active_experts, triton.cdiv(T, BLOCK_T), triton.cdiv(IM, BLOCK_IM))
-    _fused_gate_up_gmm_silu[grid](
-        x.contiguous(), w_gate.contiguous(), w_up.contiguous(),
-        active_experts.contiguous(), token_offsets.contiguous(),
-        sorted_token_ids.contiguous(), out,
-        T, IM, H, int(top_k),
-        x.stride(0), x.stride(1),
-        w_gate.stride(0), w_gate.stride(1), w_gate.stride(2),
-        w_up.stride(0), w_up.stride(1), w_up.stride(2),
-        out.stride(0), out.stride(1),
-        BLOCK_T=BLOCK_T, BLOCK_IM=BLOCK_IM, BLOCK_H=BLOCK_H, ACT=int(act),
-    )
+    with torch.cuda.device(x.device):   # launch on the tensors' GPU (multi-GPU models)
+        _fused_gate_up_gmm_silu[grid](
+            x.contiguous(), w_gate.contiguous(), w_up.contiguous(),
+            active_experts.contiguous(), token_offsets.contiguous(),
+            sorted_token_ids.contiguous(), out,
+            T, IM, H, int(top_k),
+            x.stride(0), x.stride(1),
+            w_gate.stride(0), w_gate.stride(1), w_gate.stride(2),
+            w_up.stride(0), w_up.stride(1), w_up.stride(2),
+            out.stride(0), out.stride(1),
+            BLOCK_T=BLOCK_T, BLOCK_IM=BLOCK_IM, BLOCK_H=BLOCK_H, ACT=int(act),
+        )
 
 
 @fused_gate_up_gmm_silu_store.register_fake
@@ -182,16 +183,17 @@ def fused_down_gmm_reduction_accumulate(
         return
     BLOCK_T, BLOCK_H, BLOCK_IM = 16, 256, 128
     grid = (num_active_experts, triton.cdiv(T, BLOCK_T), triton.cdiv(H, BLOCK_H))
-    _fused_down_gmm_reduction[grid](
-        interm.contiguous(), w_down.contiguous(),
-        active_experts.contiguous(), token_offsets.contiguous(),
-        sorted_token_ids.contiguous(), routing_weights.contiguous(), acc,
-        T, IM, H, int(top_k),
-        interm.stride(0), interm.stride(1),
-        w_down.stride(0), w_down.stride(1), w_down.stride(2),
-        acc.stride(0), acc.stride(1),
-        BLOCK_T=BLOCK_T, BLOCK_H=BLOCK_H, BLOCK_IM=BLOCK_IM,
-    )
+    with torch.cuda.device(interm.device):   # launch on the tensors' GPU (multi-GPU models)
+        _fused_down_gmm_reduction[grid](
+            interm.contiguous(), w_down.contiguous(),
+            active_experts.contiguous(), token_offsets.contiguous(),
+            sorted_token_ids.contiguous(), routing_weights.contiguous(), acc,
+            T, IM, H, int(top_k),
+            interm.stride(0), interm.stride(1),
+            w_down.stride(0), w_down.stride(1), w_down.stride(2),
+            acc.stride(0), acc.stride(1),
+            BLOCK_T=BLOCK_T, BLOCK_H=BLOCK_H, BLOCK_IM=BLOCK_IM,
+        )
 
 
 @fused_down_gmm_reduction_accumulate.register_fake
@@ -343,18 +345,19 @@ def fused_ragged_projection_gmm_store(
         _token_tiles(max_expert_rows, block_m),
         triton.cdiv(max_rank, _PROJECTION_TILE["BLOCK_R"]),
     )
-    _fused_ragged_projection_gmm_kernel[grid](
-        inputs.contiguous(), factors, factor_base, ranks,
-        token_offsets.contiguous(), sorted_token_ids.contiguous(), out,
-        int(top_k), inputs.stride(0), inputs.stride(1),
-        out.stride(0), out.stride(1),
-        EXPERT_OFFSET=int(expert_offset), MAX_RANK=max_rank,
-        INPUT_SIZE=int(input_size), SOURCE_IS_SORTED=bool(source_is_sorted),
-        BASE_ALIGN=_base_alignment(int(input_size)),
-        BLOCK_M=block_m, BLOCK_R=_PROJECTION_TILE["BLOCK_R"], BLOCK_K=block_k,
-        num_warps=num_warps,
-        num_stages=_PROJECTION_TILE["num_stages"],
-    )
+    with torch.cuda.device(inputs.device):   # launch on the tensors' GPU (multi-GPU models)
+        _fused_ragged_projection_gmm_kernel[grid](
+            inputs.contiguous(), factors, factor_base, ranks,
+            token_offsets.contiguous(), sorted_token_ids.contiguous(), out,
+            int(top_k), inputs.stride(0), inputs.stride(1),
+            out.stride(0), out.stride(1),
+            EXPERT_OFFSET=int(expert_offset), MAX_RANK=max_rank,
+            INPUT_SIZE=int(input_size), SOURCE_IS_SORTED=bool(source_is_sorted),
+            BASE_ALIGN=_base_alignment(int(input_size)),
+            BLOCK_M=block_m, BLOCK_R=_PROJECTION_TILE["BLOCK_R"], BLOCK_K=block_k,
+            num_warps=num_warps,
+            num_stages=_PROJECTION_TILE["num_stages"],
+        )
 
 
 @fused_ragged_projection_gmm_store.register_fake
@@ -462,17 +465,18 @@ def fused_ragged_gate_up_gmm_silu_store(
         _token_tiles(int(tokens), block_m),
         triton.cdiv(intermediate, _GATE_UP_TILE["BLOCK_N"]),
     )
-    _fused_ragged_gate_up_gmm_silu_kernel[grid](
-        latent, gate_factors, up_factors, factor_base, ranks,
-        token_offsets.contiguous(), out,
-        latent.stride(0), latent.stride(1), out.stride(0), out.stride(1),
-        EXPERT_OFFSET=int(expert_offset), INTERMEDIATE=intermediate,
-        BASE_ALIGN=_base_alignment(intermediate),
-        BLOCK_M=block_m, BLOCK_N=_GATE_UP_TILE["BLOCK_N"], BLOCK_K=block_k,
-        ACT=int(act),
-        num_warps=num_warps,
-        num_stages=_GATE_UP_TILE["num_stages"],
-    )
+    with torch.cuda.device(latent.device):   # launch on the tensors' GPU (multi-GPU models)
+        _fused_ragged_gate_up_gmm_silu_kernel[grid](
+            latent, gate_factors, up_factors, factor_base, ranks,
+            token_offsets.contiguous(), out,
+            latent.stride(0), latent.stride(1), out.stride(0), out.stride(1),
+            EXPERT_OFFSET=int(expert_offset), INTERMEDIATE=intermediate,
+            BASE_ALIGN=_base_alignment(intermediate),
+            BLOCK_M=block_m, BLOCK_N=_GATE_UP_TILE["BLOCK_N"], BLOCK_K=block_k,
+            ACT=int(act),
+            num_warps=num_warps,
+            num_stages=_GATE_UP_TILE["num_stages"],
+        )
 
 
 @fused_ragged_gate_up_gmm_silu_store.register_fake
@@ -582,17 +586,18 @@ def fused_ragged_down_gmm_reduction_accumulate(
         _token_tiles(tokens, block_m),
         triton.cdiv(hidden, _DOWN_TILE["BLOCK_N"]),
     )
-    _fused_ragged_down_gmm_reduction_kernel[grid](
-        latent, basis, factor_base, ranks, token_offsets.contiguous(),
-        sorted_token_ids.contiguous(), routing_weights.contiguous(), acc,
-        int(top_k), latent.stride(0), latent.stride(1),
-        acc.stride(0), acc.stride(1),
-        EXPERT_OFFSET=int(expert_offset), HIDDEN=hidden,
-        BASE_ALIGN=_base_alignment(hidden),
-        BLOCK_M=block_m, BLOCK_N=_DOWN_TILE["BLOCK_N"], BLOCK_K=block_k,
-        num_warps=num_warps,
-        num_stages=_DOWN_TILE["num_stages"],
-    )
+    with torch.cuda.device(latent.device):   # launch on the tensors' GPU (multi-GPU models)
+        _fused_ragged_down_gmm_reduction_kernel[grid](
+            latent, basis, factor_base, ranks, token_offsets.contiguous(),
+            sorted_token_ids.contiguous(), routing_weights.contiguous(), acc,
+            int(top_k), latent.stride(0), latent.stride(1),
+            acc.stride(0), acc.stride(1),
+            EXPERT_OFFSET=int(expert_offset), HIDDEN=hidden,
+            BASE_ALIGN=_base_alignment(hidden),
+            BLOCK_M=block_m, BLOCK_N=_DOWN_TILE["BLOCK_N"], BLOCK_K=block_k,
+            num_warps=num_warps,
+            num_stages=_DOWN_TILE["num_stages"],
+        )
 
 
 @fused_ragged_down_gmm_reduction_accumulate.register_fake
