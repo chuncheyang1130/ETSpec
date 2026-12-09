@@ -50,11 +50,13 @@ _RELEASE_FILES = {
     ],
 }
 
-# The evaluation window: January through April 2025, as a half-open range.
+# The evaluation window: the whole v5 + v6 span, 2024-09-22 through 2025-04-06,
+# as a half-open range: 342 questions (154 hard / 104 medium / 84 easy).
 # LiveCodeBench's newest problem is 2025-04-06 (v6 is the final release; the
-# dataset has not been updated since 2025-06), so this window is also the whole
-# 2025 portion of the benchmark: 182 questions (51 Jan / 51 Feb / 68 Mar / 12 Apr).
-DEFAULT_START_DATE = "2025-01-01"
+# dataset has not been updated since 2025-06). Until 2026-11-24 the window started
+# at 2025-01-01 (the 2025 portion only, 182 questions: 51 Jan / 51 Feb / 68 Mar /
+# 12 Apr); that subset can still be scored from a 342-question run by contest date.
+DEFAULT_START_DATE = "2024-09-22"
 DEFAULT_END_DATE = "2025-05-01"
 
 # `v5_v6` is the smallest pair of increments that fully contains the window

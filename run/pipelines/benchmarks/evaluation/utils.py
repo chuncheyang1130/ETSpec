@@ -8,7 +8,8 @@ from collections import Counter
 from fuzzywuzzy import fuzz
 from rouge import Rouge
 from typing import List, Tuple, Dict, Optional, Any
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoModelForCausalLM
+from specdecodes.helpers.model_store import load_tokenizer, resolve_model_path
 
 def normalize_answer(s):
     """Lower text and remove punctuation, articles and extra whitespace."""
@@ -161,7 +162,7 @@ class LLMJudge:
                            if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8
                            else torch.float16)
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
+        self.tokenizer = load_tokenizer(
             model_name, use_fast=True, trust_remote_code=trust_remote_code
         )
         if self.tokenizer.pad_token_id is None:
@@ -169,11 +170,11 @@ class LLMJudge:
 
         if device is not None:
             self.model = AutoModelForCausalLM.from_pretrained(
-                model_name, trust_remote_code=trust_remote_code, torch_dtype=torch_dtype
+                resolve_model_path(model_name), trust_remote_code=trust_remote_code, torch_dtype=torch_dtype
             ).to(device)
         else:
             self.model = AutoModelForCausalLM.from_pretrained(
-                model_name, trust_remote_code=trust_remote_code, torch_dtype=torch_dtype,
+                resolve_model_path(model_name), trust_remote_code=trust_remote_code, torch_dtype=torch_dtype,
                 device_map=device_map
             )
         self.model.eval()

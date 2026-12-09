@@ -2,7 +2,8 @@
 
 import torch
 import torch.nn as nn
-from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
+from transformers import AutoModelForCausalLM, AutoConfig
+from specdecodes.helpers.model_store import resolve_model_path
 from transformers.cache_utils import DynamicCache
 
 import numpy as np
@@ -20,12 +21,12 @@ def flush_cache():
 
 
 def load_model(llm_path, dtype=torch.float16):
-    config = AutoConfig.from_pretrained(llm_path)
+    config = AutoConfig.from_pretrained(resolve_model_path(llm_path))
     config._attn_implementation = "sdpa"
 
     model = AutoModelForCausalLM.from_pretrained(
         config=config,
-        pretrained_model_name_or_path=llm_path,
+        pretrained_model_name_or_path=resolve_model_path(llm_path),
         torch_dtype=dtype,
         device_map="auto"
     )

@@ -53,7 +53,8 @@ AVAILABLE_BENCHMARKS = [
     "gpqa",
     "livecodebench",
     "openhermes",
-    "mmlu-pro"
+    "mmlu-pro",
+    "wildbench-cw",
 ]
 
 _LOADER_CONFIG = {
@@ -75,6 +76,7 @@ _LOADER_CONFIG = {
     "livecodebench":        (".livecodebench", "load_livecodebench_dataset"),
     "openhermes":           (".openhermes", "load_openhermes_dataset"),
     "mmlu-pro":             (".mmlu_pro", "load_mmlu_pro_dataset"),
+    "wildbench-cw":         (".wildbench", "load_wildbench_creative_dataset"),
     
     # math
     "gsm8k":                (".gsm8k", "load_gsm8k_dataset"),

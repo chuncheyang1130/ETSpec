@@ -6,6 +6,7 @@ QWEN_QUERY_TEMPLATE = r"""
 Your code should satisfy the following assertion:
 {Example}
 You should put your solution inside ```python ... ``` block.
+Solution: ```python
 """.strip()
 
 LLAMA_QUERY_TEMPLATE = r"""
@@ -13,6 +14,7 @@ LLAMA_QUERY_TEMPLATE = r"""
 Your code should satisfy the following assertion:
 {Example}
 You should put your solution inside ```python ... ``` block.
+Solution: ```python
 """.strip()
 
 # MBPP

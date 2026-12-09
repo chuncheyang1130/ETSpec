@@ -7,6 +7,7 @@ Write a solution to the following problem and make sure that it passes the tests
 {Prompt}
 ```
 You should put your solution inside ```python ... ``` block.
+Solution: ```python
 """.strip()
 
 LLAMA_QUERY_TEMPLATE = r"""
@@ -15,6 +16,7 @@ Write a solution to the following problem and make sure that it passes the tests
 {Prompt}
 ```
 You should put your solution inside ```python ... ``` block.
+Solution: ```python
 """.strip()
 
 # HUMANEVAL

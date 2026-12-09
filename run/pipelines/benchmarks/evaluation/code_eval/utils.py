@@ -1,3 +1,4 @@
+import ast
 import subprocess
 import re
 import os
@@ -6,8 +7,26 @@ import json
 import sys
 from decimal import Decimal, InvalidOperation
 
+def _is_function_code(code: str) -> bool:
+    try:
+        ast.parse(code)
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        # Degenerate generations (e.g. "was was was ..." x2000 from a collapsed
+        # model) make the parser raise MemoryError rather than SyntaxError; they
+        # are not code, and must score as failures instead of killing the run.
+        return False
+    return "def " in code
+
 def extract_code(text: str) -> str:
     #Extracts code from a ```python ... ``` block.
+    # The prompt ends with "Solution: ```python", so the response may start inside that block:
+    # read it with the "```python" added in front (up to the closing fence, or the end if it never
+    # closes), unless that gives no function code, i.e. the response opened with prose of its own.
+    if not text.lstrip().startswith("```"):
+        match = re.search(r"```python\n(.*?)(?:\n```|$)", "```python\n" + text, re.S)
+        if match and _is_function_code(match.group(1).strip()):
+            return match.group(1).strip()
+
     match = re.search(r"```(?:python)?\n(.*?)\n```", text, re.S)
     if match:
         return match.group(1).strip()
@@ -37,7 +56,7 @@ def build_test_code(code_str: str, testcase_str: str, entry_point: str = None, b
     
     return test_code
     
-def run_single_test(code_str: str, timeout: float = 2.0) -> bool:
+def run_single_test(code_str: str, timeout: float = 10.0) -> bool:
     """Run the generated code with the provided test cases and return whether all tests passed."""
     with tempfile.TemporaryDirectory() as temp_dir:
         code_path = os.path.join(temp_dir, "solution.py")

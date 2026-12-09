@@ -9,6 +9,7 @@ from tqdm import tqdm
 
 from .benchmarks.registry import load_dataset, validate_benchmarks
 from .benchmarks.evaluation.eval_acc import run_math_eval, run_code_eval, run_livecodebench_eval, run_mmlu_pro_eval, run_longbench_eval, run_loglikelihood_mc_eval
+from .benchmarks.evaluation.eval_writing import run_writing_eval
 from .utils.benchmark_utils import reset_seeds, cleanup_gpu, setup_benchmark_dir
 
 BENCHMARK_EVALUATORS = {
@@ -44,6 +45,8 @@ BENCHMARK_EVALUATORS = {
     "passage_retrieval_en": run_longbench_eval,
     "lcc": run_longbench_eval,
     "repobench_p": run_longbench_eval,
+    # WildBench creative writing -- generation only, judged offline (tools/wildbench_judge.py)
+    "wildbench-cw": run_writing_eval,
 }
 
 def main(
